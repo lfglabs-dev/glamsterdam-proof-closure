@@ -947,6 +947,113 @@ theorem t_7732_mainnet_ring_alias (parent missedPeriods : Nat) :
     process_slot_ring, apply_parent_payload_ring, AvailabilityRing.getBit,
     AvailabilityRing.setBit, Nat.add_mod]
 
+/-! ## 6. Companion Frame / No-Side-Effect Theorems (ePBS Accounting & Exits) -/
+
+/-- Scoped balance ledger for applying one builder withdrawal: maps builder indices to
+consensus-layer builder balances and execution-layer addresses to ETH balances. -/
+structure BuilderWithdrawalLedger where
+  builderBalances : Nat → Nat
+  executionBalances : Nat → Nat
+
+/-- Apply one covered builder withdrawal `w`: debit `w.builderIndex` by `w.amount`
+and credit `w.feeRecipient` by `w.amount`, leaving all other accounts untouched. -/
+def apply_covered_builder_withdrawal
+    (w : BuilderPendingWithdrawal)
+    (ledger : BuilderWithdrawalLedger) : BuilderWithdrawalLedger :=
+  { builderBalances := fun b =>
+      if b = w.builderIndex then
+        saturatingSub (ledger.builderBalances b) w.amount
+      else
+        ledger.builderBalances b
+    executionBalances := fun a =>
+      if a = w.feeRecipient then
+        ledger.executionBalances a + w.amount
+      else
+        ledger.executionBalances a }
+
+/-- **Companion balance frame for one covered builder withdrawal (T-7732-WITHDRAWAL-BALANCE-FRAME)**
+
+*Natural property.* Applying one covered builder withdrawal debits the paying builder by the exact
+withdrawal amount, credits the designated fee recipient by that same amount, and leaves every other
+builder balance and every other execution-layer account balance unchanged.
+
+*Formal statement.* Given `w.amount ≤ ledger.builderBalances w.builderIndex`, the post-state
+`post := apply_covered_builder_withdrawal w ledger` satisfies:
+1. `post.builderBalances w.builderIndex + w.amount = ledger.builderBalances w.builderIndex`
+2. `post.executionBalances w.feeRecipient = ledger.executionBalances w.feeRecipient + w.amount`
+3. `∀ b, b ≠ w.builderIndex → post.builderBalances b = ledger.builderBalances b`
+4. `∀ a, a ≠ w.feeRecipient → post.executionBalances a = ledger.executionBalances a`
+-/
+theorem t_7732_withdrawal_balance_frame
+    (w : BuilderPendingWithdrawal)
+    (ledger : BuilderWithdrawalLedger)
+    (h_covered : w.amount ≤ ledger.builderBalances w.builderIndex) :
+    let post := apply_covered_builder_withdrawal w ledger
+    (post.builderBalances w.builderIndex + w.amount = ledger.builderBalances w.builderIndex) ∧
+    (post.executionBalances w.feeRecipient = ledger.executionBalances w.feeRecipient + w.amount) ∧
+    (∀ b, b ≠ w.builderIndex → post.builderBalances b = ledger.builderBalances b) ∧
+    (∀ a, a ≠ w.feeRecipient → post.executionBalances a = ledger.executionBalances a) := by
+  dsimp only [apply_covered_builder_withdrawal]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [↓reduceIte]
+    exact t_7732_builder_withdrawal_no_underflow _ _ h_covered
+  · simp
+  · intro b hb
+    simp [hb]
+  · intro a ha
+    simp [ha]
+
+/-- Apply a builder exit request to the builder registry (`process_builder_exit_request`,
+`beacon-chain.md:2368-2384`): if `can_builder_exit` holds for `targetIdx`, set
+`withdrawableEpoch := currentEpoch + MIN_BUILDER_WITHDRAWABILITY_DELAY` on `targetIdx` only;
+otherwise leave the entire registry unchanged. -/
+def apply_builder_exit_request
+    (registry : Nat → Builder)
+    (targetIdx finalizedEpoch currentEpoch pendingToWithdraw : Nat) : Nat → Builder :=
+  if can_builder_exit (is_active_builder (registry targetIdx) finalizedEpoch) pendingToWithdraw then
+    fun idx =>
+      if idx = targetIdx then
+        { registry idx with withdrawableEpoch := currentEpoch + MIN_BUILDER_WITHDRAWABILITY_DELAY }
+      else
+        registry idx
+  else
+    registry
+
+/-- **Companion registry frame for builder exit requests (T-7732-EXIT-REGISTRY-FRAME)**
+
+*Natural property.* A builder exit request rejected for an outstanding obligation (or inactivity)
+leaves the entire builder registry unchanged; an accepted exit updates only the intended builder's
+`withdrawableEpoch` and preserves every other builder entry and the target's balance and deposit epoch.
+
+*Formal statement.* For `post := apply_builder_exit_request registry targetIdx finalizedEpoch currentEpoch pendingToWithdraw`:
+1. If `can_builder_exit (is_active_builder (registry targetIdx) finalizedEpoch) pendingToWithdraw = false`,
+   then `∀ idx, post idx = registry idx`.
+2. If `can_builder_exit (is_active_builder (registry targetIdx) finalizedEpoch) pendingToWithdraw = true`,
+   then `(post targetIdx).withdrawableEpoch = currentEpoch + MIN_BUILDER_WITHDRAWABILITY_DELAY`,
+   `(post targetIdx).balance = (registry targetIdx).balance`,
+   `(post targetIdx).depositEpoch = (registry targetIdx).depositEpoch`,
+   and `∀ idx, idx ≠ targetIdx → post idx = registry idx`.
+-/
+theorem t_7732_exit_registry_frame
+    (registry : Nat → Builder)
+    (targetIdx finalizedEpoch currentEpoch pendingToWithdraw : Nat) :
+    let post := apply_builder_exit_request registry targetIdx finalizedEpoch currentEpoch pendingToWithdraw
+    (can_builder_exit (is_active_builder (registry targetIdx) finalizedEpoch) pendingToWithdraw = false →
+      ∀ idx, post idx = registry idx) ∧
+    (can_builder_exit (is_active_builder (registry targetIdx) finalizedEpoch) pendingToWithdraw = true →
+      (post targetIdx).withdrawableEpoch = currentEpoch + MIN_BUILDER_WITHDRAWABILITY_DELAY ∧
+      (post targetIdx).balance = (registry targetIdx).balance ∧
+      (post targetIdx).depositEpoch = (registry targetIdx).depositEpoch ∧
+      (∀ idx, idx ≠ targetIdx → post idx = registry idx)) := by
+  dsimp only [apply_builder_exit_request]
+  constructor
+  · intro h_rej idx
+    simp [h_rej]
+  · intro h_acc
+    simp [h_acc]
+    intro idx hne
+    simp [hne]
+
 @[inline, export glamsterdam_eip7732_can_cover_bid_cabi]
 def eip7732_can_cover_bid_cabi (builderBalance pendingToWithdraw bidAmount : UInt64) : Bool :=
   can_builder_cover_bid builderBalance.toNat pendingToWithdraw.toNat bidAmount.toNat
