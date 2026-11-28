@@ -178,6 +178,15 @@ inductive ChildConfirmationTiming where
   | confirmedAfterTwoEpochs
   deriving Repr, DecidableEq, BEq
 
+/-- Positive bids record a payment. A zero-value bid contributes an empty entry
+to the single-slot lifecycle; the complete bid operation leaves the queue unchanged. -/
+def paymentForBid (bid : BuilderPendingWithdrawal) (proposer weight : Nat) : BuilderPendingPayment :=
+  if bid.amount > 0 then {weight := weight, withdrawal := bid, proposerIndex := proposer} else {}
+
+/-- Once the parent has left the two-epoch window, settlement uses its cached bid. -/
+def appendOlderBid (ws : List BuilderPendingWithdrawal) (bid : BuilderPendingWithdrawal) :=
+  if bid.amount > 0 then ws ++ [bid] else ws
+
 /-- Full 2-epoch slot settlement lifecycle combining all three `parent_epoch` branches of
 `apply_parent_execution_payload` (`settle_builder_payment:1538-1544`, `1799-1814`) and two
 epoch-boundary rotations of `process_builder_pending_payments` (`1719-1732`).
@@ -187,13 +196,8 @@ the rotated first-epoch entry. After two empty epochs the child uses the origina
 def settle_slot_bid_lifecycle
     (feeRecipient bidValue builderIdx proposerIdx attestedWeight quorum : Nat)
     (timing : ChildConfirmationTiming) : List BuilderPendingWithdrawal :=
-  let mkPayment (w : Nat) : BuilderPendingPayment :=
-    if bidValue > 0 then
-      { weight := w
-        withdrawal := ⟨feeRecipient, bidValue, builderIdx⟩
-        proposerIndex := proposerIdx }
-    else
-      {}
+  let bid := BuilderPendingWithdrawal.mk feeRecipient bidValue builderIdx
+  let mkPayment (w : Nat) := paymentForBid bid proposerIdx w
   match timing with
   | .notConfirmed =>
     let (first1, second1, w1) := process_builder_pending_payments quorum [{}] [mkPayment attestedWeight] []
@@ -205,7 +209,7 @@ def settle_slot_bid_lifecycle
     let (_, _, w2) := process_builder_pending_payments quorum first1 second1 w1
     w2
   | .confirmedNextEpoch =>
-    let (first1, second1, w1) := process_builder_pending_payments quorum [{}] [mkPayment 0] []
+    let (first1, second1, w1) := process_builder_pending_payments quorum [{}] [mkPayment attestedWeight] []
     let (clearedSlot, wChild) :=
       match first1 with
       | p :: _ => settle_builder_payment p w1
@@ -215,16 +219,30 @@ def settle_slot_bid_lifecycle
   | .confirmedAfterTwoEpochs =>
     let (first1, second1, w1) := process_builder_pending_payments quorum [{}] [mkPayment 0] []
     let (_, _, w2) := process_builder_pending_payments quorum first1 second1 w1
-    if bidValue > 0 then
-      w2 ++ [⟨feeRecipient, bidValue, builderIdx⟩]
-    else
-      w2
+    appendOlderBid w2 bid
 
-/-- T-7732-SINGLE-SETTLEMENT: Across all four `ChildConfirmationTiming` cases (`notConfirmed`,
-`confirmedSameEpoch`, `confirmedNextEpoch`, `confirmedAfterTwoEpochs`), every committed builder bid
-(`bidValue`) is settled at most once across `apply_parent_execution_payload` and
-`process_builder_pending_payments`: for any `quorum > 0`, the total withdrawal amount queued is at
-most `bidValue` (never double-settled as `2 * bidValue`). -/
+/-- A fresh positive bid crosses two boundaries with no intervening blocks. The
+first rotation preserves the complete entry; the second evicts it without paying.
+The only weight used here comes from bid creation, and each boundary may have a
+different positive quorum. This is the tracked-slot projection, not a fork-choice
+or whole-BeaconState reachability theorem. -/
+theorem fresh_bid_across_two_empty_epochs (bid : BuilderPendingWithdrawal)
+    (proposer firstQuorum secondQuorum : Nat) (existing : List BuilderPendingWithdrawal)
+    (hbid : 0 < bid.amount) (hfirst : 0 < firstQuorum) (hsecond : 0 < secondQuorum) :
+    let entry := paymentForBid bid proposer 0
+    let (first, second, ws) := process_builder_pending_payments firstQuorum [{}] [entry] existing
+    let (_, _, next) := process_builder_pending_payments secondQuorum first second ws
+    first = [entry] ∧ entry.weight = 0 ∧ next = existing ∧
+      appendOlderBid next bid = existing ++ [bid] := by
+  simp [process_builder_pending_payments, paymentForBid, appendOlderBid, hbid,
+    Nat.not_le_of_lt hfirst, Nat.not_le_of_lt hsecond]
+
+/-- **Single settlement (T-7732-SINGLE-SETTLEMENT)**
+
+*Natural property.* A committed bid can queue at most its value, across the confirmation and quorum paths of the modeled lifecycle.
+
+*Formal statement.* For any positive quorum and any of the four confirmation timings, the sum of withdrawal amounts produced by one bid is at most `bidValue`.
+-/
 theorem t_7732_single_settlement
     (feeRecipient bidValue builderIdx proposerIdx attestedWeight quorum : Nat)
     (timing : ChildConfirmationTiming)
@@ -233,7 +251,7 @@ theorem t_7732_single_settlement
       (settle_slot_bid_lifecycle feeRecipient bidValue builderIdx proposerIdx
         attestedWeight quorum timing) ≤ bidValue := by
   have h_q0 : quorum ≠ 0 := by omega
-  dsimp [settle_slot_bid_lifecycle, settle_builder_payment, process_builder_pending_payments,
+  dsimp [settle_slot_bid_lifecycle, paymentForBid, appendOlderBid, settle_builder_payment, process_builder_pending_payments,
     sum_withdrawal_amounts]
   cases timing <;> by_cases h_bid : bidValue > 0 <;> simp [h_bid, h_q0]
   by_cases h_wt : attestedWeight ≥ quorum <;> simp [h_wt]
@@ -251,15 +269,15 @@ theorem t_7732_single_withdrawal_entry
       attestedWeight quorum timing).length ≤ 1 := by
   have h_q0 : quorum ≠ 0 := by omega
   cases timing <;> by_cases h_bid : bidValue > 0 <;> by_cases h_wt : attestedWeight ≥ quorum <;>
-    simp [settle_slot_bid_lifecycle, settle_builder_payment, process_builder_pending_payments,
-      h_bid, h_q0, h_wt]
+    simp [settle_slot_bid_lifecycle, paymentForBid, appendOlderBid, settle_builder_payment,
+      process_builder_pending_payments, h_bid, h_q0, h_wt]
 
-/-- “The proposer is paid the bid” at the queue boundary: the lifecycle of one
-positive, uncancelled bid produces exactly one pending withdrawal with the specified
-fee recipient, full bid value and builder index. Requires positive quorum and either
-child confirmation or sufficient attestation weight. Gloas beacon-chain.md
-1538–1544, 1719–1732 and 1799–1814 enqueue the withdrawal; this theorem ends
-before the withdrawal sweep or any execution-layer account credit. -/
+/-- **Proposer payment guarantee (T-7732-PAYMENT-GUARANTEE)**
+
+*Natural property.* Child confirmation or sufficient ordinary beacon attestation weight queues the full bid for the designated fee recipient.
+
+*Formal statement.* For a positive bid and positive quorum, if the child confirms or `attestedWeight ≥ quorum`, the lifecycle returns exactly `[⟨feeRecipient, bidValue, builderIdx⟩]`. This is a pending withdrawal.
+-/
 theorem t_7732_payment_guarantee
     (feeRecipient bidValue builderIdx proposerIdx attestedWeight quorum : Nat)
     (timing : ChildConfirmationTiming)
@@ -269,7 +287,7 @@ theorem t_7732_payment_guarantee
     settle_slot_bid_lifecycle feeRecipient bidValue builderIdx proposerIdx
       attestedWeight quorum timing = [⟨feeRecipient, bidValue, builderIdx⟩] := by
   have h_q0 : quorum ≠ 0 := by omega
-  dsimp [settle_slot_bid_lifecycle, settle_builder_payment, process_builder_pending_payments]
+  dsimp [settle_slot_bid_lifecycle, paymentForBid, appendOlderBid, settle_builder_payment, process_builder_pending_payments]
   cases timing
   · rcases h_timely with h_conf | h_att
     · contradiction
@@ -300,8 +318,12 @@ def can_builder_cover_bid (builderBalance pendingToWithdraw bidAmount : Nat) : B
   if builderBalance < minBalance then false
   else decide (builderBalance - minBalance ≥ bidAmount)
 
-/-- T-7732-BUILDER-SOLVENCY: `can_builder_cover_bid = true` guarantees that the builder's
-balance covers `MIN_DEPOSIT_AMOUNT` plus all pending withdrawals/payments plus `bidAmount`. -/
+/-- **Builder solvency at bid admission (T-7732-BUILDER-SOLVENCY)**
+
+*Natural property.* A builder whose bid passes the coverage check can cover the bid, its pending obligations and the minimum deposit.
+
+*Formal statement.* If `can_builder_cover_bid builderBalance pendingToWithdraw bidAmount = true`, then `builderBalance ≥ MIN_DEPOSIT_AMOUNT + pendingToWithdraw + bidAmount`. Equality suffices.
+-/
 theorem t_7732_builder_solvency (builderBalance pendingToWithdraw bidAmount : Nat)
     (h : can_builder_cover_bid builderBalance pendingToWithdraw bidAmount = true) :
     builderBalance ≥ MIN_DEPOSIT_AMOUNT + pendingToWithdraw + bidAmount := by
@@ -322,12 +344,12 @@ theorem t_7732_builder_withdrawal_no_underflow (builderBalance withdrawn : Nat)
   unfold saturatingSub
   split <;> omega
 
-/-- T-7732-NO-ETH-MINTING. The pinned bid-coverage check (1184-1193)
-reserves the deposit floor, existing obligations and the new bid.
-For a positive quorum, subtracting the amount queued by this bid from
-the builder balance conserves the sum and leaves the reserves intact.
-The two terms are a modeled debit and queued withdrawals. Actual delivery
-by the execution layer is a separate transition. -/
+/-- **Supply neutrality for one builder bid (T-7732-NO-ETH-MINTING)**
+
+*Natural property.* The modeled builder debit exactly accounts for the amount queued for withdrawal. Within that accounting, no ETH is created or lost.
+
+*Formal statement.* Given bid coverage and a positive quorum, `postBuilderBalance + settled = builderBalance` and `postBuilderBalance ≥ MIN_DEPOSIT_AMOUNT + pendingToWithdraw`. Here `settled` sums the queued withdrawal amounts. Recipient balances and unrelated accounts are outside this statement.
+-/
 theorem t_7732_no_eth_minting
     (builderBalance pendingToWithdraw feeRecipient bidValue builderIdx proposerIdx
       attestedWeight quorum : Nat)
@@ -357,9 +379,12 @@ def is_active_builder (b : Builder) (finalizedEpoch : Nat) : Bool :=
 def can_builder_exit (isActive : Bool) (pendingToWithdraw : Nat) : Bool :=
   isActive && decide (pendingToWithdraw = 0)
 
-/-- T-7732-EXIT-SAFETY: `process_builder_exit_request` (`beacon-chain.md:2368-2384`) only initiates
-a builder exit when `pendingToWithdraw = 0`, preventing an exiting builder from defaulting on
-pending bids. -/
+/-- **Builder exit safety (T-7732-EXIT-SAFETY)**
+
+*Natural property.* A builder must be active and have no outstanding payment obligations to pass the exit-initiation check.
+
+*Formal statement.* If `can_builder_exit isActive pendingToWithdraw = true`, then `isActive = true ∧ pendingToWithdraw = 0`. The subsequent withdrawal of the stake is a separate operation.
+-/
 theorem t_7732_exit_safety (isActive : Bool) (pendingToWithdraw : Nat)
     (h : can_builder_exit isActive pendingToWithdraw = true) :
     isActive = true ∧ pendingToWithdraw = 0 := by
@@ -397,8 +422,12 @@ def accrue_attester_weight_trace
         st)
     (alreadyParticipated, currentWeight)
 
-/-- T-7732-QUORUM-NO-DOUBLE-COUNT: Two attestations from the same validator within the same epoch
-add `effectiveBalance` to `payment.weight` at most once (`beacon-chain.md:2447-2467`). -/
+/-- **Attestation weight counted once (T-7732-QUORUM-NO-DOUBLE-COUNT)**
+
+*Natural property.* Two weight updates for the same validator within one epoch contribute its effective balance once to the builder payment quorum.
+
+*Formal statement.* Starting with no prior participation and weight `w`, the first call to `accrue_attester_weight` sets the participation flag. The second uses that flag, so the final weight is `w + eb`.
+-/
 theorem t_7732_quorum_no_double_count (w eb : Nat) :
     let (flag1, w1) := accrue_attester_weight false w eb
     let (_, w2) := accrue_attester_weight flag1 w1 eb
@@ -454,17 +483,12 @@ take effect). -/
 def is_canonical_full_slot_payload (committedBidBlockHash : Nat) (candidate : SlotCandidatePayload) : Bool :=
   candidate.blockHash == committedBidBlockHash
 
-/-- T-7732-SAME-SLOT-UNBUNDLING (Potuz Property 3 — Same-Slot Unbundling Resistance):
-Suppose at slot `N`:
-1. The unique consensus block at slot `N` commits via `process_execution_payload_bid`
-   (`beacon-chain.md:2215`) to the builder's bid hash `committedBidBlockHash = builderPayload.blockHash`.
-2. `block_hash` is collision-resistant across candidate payloads at slot `N`
-   (`candidate.blockHash = builderPayload.blockHash → candidate = builderPayload`).
-Then for any candidate execution payload `candidate` that becomes canonical at slot `N`
-(`is_canonical_full_slot_payload committedBidBlockHash candidate = true`) and includes a private
-transaction `txPriv` (`txPriv ∈ candidate.transactions`), `candidate` is necessarily the builder's
-own committed payload (`candidate = builderPayload ∧ txPriv ∈ builderPayload.transactions`). No
-other canonical block at slot `N` can unbundle and include `txPriv`. -/
+/-- **Same-slot unbundling at the consensus boundary (T-7732-SAME-SLOT-UNBUNDLING)**
+
+*Natural property.* A candidate containing the transaction and matching the committed block hash must be the builder’s payload, assuming that hash identifies it uniquely among the candidates.
+
+*Formal statement.* Given the bid commitment, the hash-uniqueness premise, a matching candidate and `txPriv ∈ candidate.transactions`, the conclusion is `candidate = builderPayload ∧ txPriv ∈ builderPayload.transactions`. The model tracks transaction inclusion; it does not track who knew the transaction before reveal, gossip leakage or fork choice.
+-/
 theorem t_7732_same_slot_unbundling
     (committedBidBlockHash txPriv : Nat)
     (builderPayload candidate : SlotCandidatePayload)
@@ -555,9 +579,12 @@ def apply_parent_payment_patched (s : GloasParentPaymentState) : GloasParentPaym
   else
     { s with latestBidValue := bidValue }
 
-/-- T-7732-SLASHED-NO-RESURRECTION: On the patched specification, if `parentProposerSlashed = true`,
-`apply_parent_execution_payload` never appends a `BuilderPendingWithdrawal` regardless of how
-many epochs elapsed between the parent block and the child block. -/
+/-- **Slashed proposer payment revocation under the proposed fix (#5754) (T-7732-SLASHED-NO-RESURRECTION)**
+
+*Natural property.* Processing the slashed parent’s bid adds no withdrawal, however many epochs elapsed before the child arrived.
+
+*Formal statement.* If `s.parentProposerSlashed = true`, then `(apply_parent_payment_patched s).pendingWithdrawals = s.pendingWithdrawals`. This preserves entries already in the queue and concerns one application of the patched transition.
+-/
 theorem t_7732_slashed_no_resurrection (s : GloasParentPaymentState)
     (h_slashed : s.parentProposerSlashed = true) :
     (apply_parent_payment_patched s).pendingWithdrawals = s.pendingWithdrawals := by
@@ -653,8 +680,12 @@ def eip7732_frame_invariant : FrameInvariant GloasParentPaymentState Bool Untouc
     dsimp only [process_parent_payload_if_full, apply_parent_payment_patched]
     repeat (first | rfl | split)
 
-/-- Iterating the patched parent-payment transition leaves the three modeled
-consensus roots unchanged, for any sequence of full and empty parents. -/
+/-- **Preservation of unrelated modeled state (T-7732-FRAME)**
+
+*Natural property.* Processing a sequence of full or empty parents preserves the three consensus roots represented in the payment model.
+
+*Formal statement.* Folding `process_parent_payload_if_full` over any list of steps preserves `s.untouchedCl`: the validator registry root, BLS-to-execution root and sync committee root. The full-parent step uses the patched payment abstraction.
+-/
 theorem t_7732_frame (s : GloasParentPaymentState) (steps : List Bool) :
     (steps.foldl (fun st isFull => process_parent_payload_if_full isFull st) s).untouchedCl =
       s.untouchedCl :=
